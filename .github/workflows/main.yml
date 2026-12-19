@@ -1,0 +1,166 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Configure Core RDP Settings
+        shell: powershell
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -Force
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+      - name: Create RDP User with Random Credentials
+        shell: powershell
+        run: |
+          $username = "RDP" + (Get-Random -Minimum 10000 -Maximum 99999)
+
+          $chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#$!"
+          $password = -join (1..20 | ForEach-Object {
+            $chars[(Get-Random -Minimum 0 -Maximum $chars.Length)]
+          })
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          New-LocalUser -Name $username `
+            -Password $securePass `
+            -AccountNeverExpires
+
+          Add-LocalGroupMember -Group "Administrators" -Member $username
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+
+          "RDP_USERNAME=$username" >> $env:GITHUB_ENV
+
+          $encoded = [Convert]::ToBase64String(
+            [Text.Encoding]::UTF8.GetBytes($password)
+          )
+
+          "RDP_PASSWORD=$encoded" >> $env:GITHUB_ENV
+
+      - name: Install Google Chrome
+        shell: powershell
+        run: |
+          winget install --id Google.Chrome `
+            --exact --silent `
+            --accept-package-agreements `
+            --accept-source-agreements
+
+      - name: Install GoLogin Browser
+        shell: powershell
+        run: |
+          Write-Host "Installing GoLogin Browser..."
+
+          $url = "https://gologin.com/download"
+
+          Write-Host "Official GoLogin download page: $url"
+
+          $page = Invoke-WebRequest -Uri $url -UseBasicParsing
+
+          $links = [regex]::Matches(
+            $page.Content,
+            'https?://[^" ]+\.exe(?:\?[^" ]*)?'
+          )
+
+          if ($links.Count -eq 0) {
+            throw "Official Windows installer URL not found."
+          }
+
+          $installerUrl = $links[0].Value
+          $installer = "$env:TEMP\GoLoginSetup.exe"
+
+          Invoke-WebRequest -Uri $installerUrl -OutFile $installer
+
+          $signature = Get-AuthenticodeSignature $installer
+
+          if ($signature.Status -ne "Valid") {
+            throw "GoLogin installer signature verification failed."
+          }
+
+          Start-Process -FilePath $installer -Wait
+
+          Write-Host "GoLogin installation completed."
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $path = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $url -OutFile $path
+
+          Start-Process msiexec.exe `
+            -ArgumentList "/i `"$path`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item $path -Force
+
+      - name: Establish Tailscale Connection
+        shell: powershell
+        env:
+          TS_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if (-not $env:TS_AUTH_KEY) {
+            throw "Tailscale auth key missing"
+          }
+
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey="$env:TS_AUTH_KEY" `
+            --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 5
+            $ip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 |
+              Select-Object -First 1
+          }
+
+          if (-not $ip) {
+            throw "Tailscale connection failed"
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        shell: powershell
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP -Port 3389
+
+          if (-not $result.TcpTestSucceeded) {
+            throw "RDP connection failed"
+          }
+
+      - name: Display RDP Credentials
+        shell: powershell
+        run: |
+          $password = [Text.Encoding]::UTF8.GetString(
+            [Convert]::FromBase64String($env:RDP_PASSWORD)
+          )
+
+          Write-Host "RDP ADDRESS: $env:TAILSCALE_IP"
+          Write-Host "USERNAME: $env:RDP_USERNAME"
+          Write-Host "PASSWORD: $password"
+          Write-Host "Chrome: Installed"
+          Write-Host "GoLogin: Installation attempted"
+
+      - name: Maintain Connection
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP Active"
+            Start-Sleep -Seconds 300
+          }
